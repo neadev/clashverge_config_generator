@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Clash Verge Config Generator</title>
+  <style>
+    body { font-family: sans-serif; padding: 20px; max-width: 900px; margin: auto; }
+    input { width: 100%; padding: 8px; margin: 8px 0; }
+    button { padding: 10px 20px; font-size: 16px; margin: 10px 0; }
+    pre {
+      background: #f8f8f8;
+      border: 1px solid #ddd;
+      padding: 12px;
+      white-space: pre-wrap;
+      overflow-x: auto;
+      font-size: 14px;
+    }
+    .error { color: red; }
+    .success { color: green; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <h2>Генератор конфига Clash Verge</h2>
+  <p>URL подписки:</p>
+  <input type="text" id="subUrl" size="80"
+    value="" placeholder="https://" />
+
+  <br>
+  <button onclick="generateConfig()">Сгенерировать конфиг</button>
+
+  <div id="status"></div>
+
+  <a id="downloadLink" class="hidden" download="clash_config.yaml">📥 Скачать config.yaml</a>
+
+  <h3>Конфигурация:</h3>
+  <pre id="configOutput" class="hidden"></pre>
+
+  <script src="https://cdn.jsdelivr.net/npm/js-yaml@4.1.0/dist/js-yaml.min.js"></script>
+  <script>
+    // Безопасное декодирование имени с fallback'ом
+    function safeDecodeName(rawName) {
+      if (!rawName) return null;
+
+      // Сначала пробуем decodeURIComponent
+      try {
+        return decodeURIComponent(rawName);
+      } catch (e) {
+        // Если не удалось — возможно, это mojibake (битая UTF-8)
+        try {
+          const bytes = new Uint8Array(rawName.length);
+          for (let i = 0; i < rawName.length; i++) {
+            bytes[i] = rawName.charCodeAt(i) & 0xFF;
+          }
+          return new TextDecoder('utf-8').decode(bytes);
+        } catch (err) {
+          // Если и это не вышло — возвращаем как есть
+          return rawName;
+        }
+      }
+    }
+
+    function parseVlessUri(uri) {
+      try {
+        const url = new URL(uri);
+        const uuid = url.username;
+        const server = url.hostname;
+        const port = parseInt(url.port) || 443;
+
+        if (!uuid || !server) return null;
+
+        const params = {};
+        for (const [key, value] of url.searchParams) {
+          params[key] = value;
+        }
+
+        // Обработка имени: сначала decodeURIComponent, потом mojibake-fix
+        const rawName = url.hash.slice(1);
+        const name = rawName ? safeDecodeName(rawName) : `${server}:${port}`;
+
+        const proxy = {
+          name: name,
+          type: 'vless',
+          server: server,
+          port: port,
+          uuid: uuid,
+          network: params.type || 'tcp',
+          tls: (params.security === 'tls' || params.security === 'reality'),
+          'client-fingerprint': params.fp || 'random'
+        };
+
+        if (params.sni) proxy.servername = params.sni;
+        if (params.flow) proxy.flow = params.flow;
+
+        if (params.security === 'reality') {
+          proxy['reality-opts'] = {};
+          if (params.pbk) proxy['reality-opts']['public-key'] = params.pbk;
+          if (params.sid) proxy['reality-opts']['short-id'] = params.sid;
+        }
+
+        return proxy;
+      } catch (e) {
+        console.warn('Ошибка парсинга URI:', uri, e);
+        return null;
+      }
+    }
+
+    async function generateConfig() {
+      const subUrl = document.getElementById('subUrl').value.trim();
+      const statusEl = document.getElementById('status');
+      const outputEl = document.getElementById('configOutput');
+      const downloadLink = document.getElementById('downloadLink');
+
+      if (!subUrl) {
+        statusEl.className = 'error';
+        statusEl.textContent = '⚠️ Укажите URL подписки.';
+        return;
+      }
+
+      statusEl.className = '';
+      statusEl.textContent = '📥 Загрузка подписки...';
+      outputEl.classList.add('hidden');
+      downloadLink.classList.add('hidden');
+
+      try {
+        const response = await fetch(subUrl, { method: 'GET' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+        const arrayBuffer = await response.arrayBuffer();
+        const uint8 = new Uint8Array(arrayBuffer);
+
+        // Попытка прочитать как UTF-8
+        let content;
+        try {
+          content = new TextDecoder('utf-8').decode(uint8);
+        } catch {
+          content = new TextDecoder('windows-1251').decode(uint8);
+        }
+
+        // Определяем base64
+        let rawText;
+        const clean = content.trim().replace(/\s/g, '');
+        if (/^[A-Za-z0-9+/=]+$/.test(clean) && clean.length > 20) {
+          try {
+            const latin1 = atob(clean);
+            const bytes = new Uint8Array(latin1.length);
+            for (let i = 0; i < latin1.length; i++) {
+              bytes[i] = latin1.charCodeAt(i) & 0xFF;
+            }
+            rawText = new TextDecoder('utf-8').decode(bytes);
+          } catch {
+            rawText = content;
+          }
+        } else {
+          rawText = content;
+        }
+
+        const vlessRegex = /vless:\/\/[^\s\[\]{}<>"`]+/gi;
+        const matches = [...new Set(rawText.match(vlessRegex) || [])];
+
+        if (matches.length === 0) {
+          statusEl.className = 'error';
+          statusEl.textContent = '❌ Не найдено ни одной VLESS ссылки.';
+          return;
+        }
+
+        statusEl.textContent = `✅ Найдено ${matches.length} уникальных VLESS ссылок. Парсинг...`;
+
+        const proxies = [];
+        for (const uri of matches) {
+          const proxy = parseVlessUri(uri);
+          if (proxy) proxies.push(proxy);
+        }
+
+        if (proxies.length === 0) {
+          statusEl.className = 'error';
+          statusEl.textContent = '❌ Не удалось распарсить ни один прокси.';
+          return;
+        }
+
+        const rules = [
+          "DOMAIN-SUFFIX,instagram.com,Proxy",
+          "DOMAIN-SUFFIX,cdninstagram.com,Proxy",
+          "DOMAIN-SUFFIX,youtube.com,Proxy",
+          "DOMAIN-SUFFIX,googlevideo.com,Proxy",
+          "DOMAIN-SUFFIX,youtube-nocookie.com,Proxy",
+          "DOMAIN-SUFFIX,googleadservices.com,Proxy",
+          "DOMAIN-SUFFIX,ytimg.com,Proxy",
+          "DOMAIN-SUFFIX,youtu.be,Proxy",
+          "DOMAIN-SUFFIX,chatgpt.com,Proxy",
+          "DOMAIN-SUFFIX,facebook.com,Proxy",
+          "DOMAIN-SUFFIX,x.com,Proxy",
+          "DOMAIN-SUFFIX,fbcdn.net,Proxy",
+          "DOMAIN-SUFFIX,t.me,Proxy",
+          "DOMAIN-SUFFIX,telegram.org,Proxy",
+          "DOMAIN-SUFFIX,telegraph.io,Proxy",
+          "DOMAIN-SUFFIX,telegra.ph,Proxy",
+          "DOMAIN-SUFFIX,ggpht.com,Proxy",
+          "DOMAIN-SUFFIX,grok.com,Proxy",
+          "DOMAIN-SUFFIX,x.ai,Proxy",
+          "DOMAIN-SUFFIX,whatsapp.com,Proxy",
+          "DOMAIN-SUFFIX,whatsapp.net,Proxy",
+          "DOMAIN-SUFFIX,gemini.google.com,Proxy",
+          "DOMAIN-SUFFIX,doubleclick,Proxy",
+          "PROCESS-NAME,Telegram.exe,Proxy",
+          "MATCH,DIRECT"
+        ];
+
+        const config = {
+          proxies: proxies,
+          'proxy-groups': [
+            {
+              name: 'Proxy',
+              type: 'select',
+              proxies: proxies.map(p => p.name).concat('DIRECT')
+            }
+          ],
+          rules: rules
+        };
+
+        const yamlStr = jsyaml.dump(config, { lineWidth: -1 });
+
+        // Вывод в браузер
+        outputEl.textContent = yamlStr;
+        outputEl.classList.remove('hidden');
+
+        // Ссылка для скачивания
+        const blob = new Blob([yamlStr], { type: 'application/yaml;charset=utf-8' });
+        downloadLink.href = URL.createObjectURL(blob);
+        downloadLink.classList.remove('hidden');
+        downloadLink.textContent = '📥 Скачать clash_config.yaml';
+
+        statusEl.className = 'success';
+        statusEl.textContent = '✅ Конфиг успешно сгенерирован!';
+
+      } catch (err) {
+        console.error(err);
+        statusEl.className = 'error';
+        statusEl.innerHTML = `❌ Ошибка: ${err.message}<br>
+          <small>Возможно, сервер блокирует CORS. Используйте локальный сервер.</small>`;
+      }
+    }
+  </script>
+</body>
+</html>
